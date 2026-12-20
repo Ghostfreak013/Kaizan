@@ -1,0 +1,171 @@
+name: Build & Release Updatable Kaizen AI APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-detect and unzip latest Kaizen AI ZIP
+        run: |
+          ZIP_FILE=$(ls -t kaizen_ai_app*.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP: $ZIP_FILE"
+            unzip -o "$ZIP_FILE" -d .
+          else
+            echo "No ZIP found in root, building from existing files..."
+          fi
+          APP_VER=$(node -p "require('./package.json').version")
+          echo "APP_VER=$APP_VER" >> $GITHUB_ENV
+          echo "Detected App Version: v$APP_VER (Build #${{ github.run_number }})"
+
+      - name: Inject optional APP_GH_TOKEN for zero-setup sync & private OTA
+        env:
+          APP_GH_TOKEN: ${{ secrets.APP_GH_TOKEN }}
+        run: |
+          if [ -n "$APP_GH_TOKEN" ]; then
+            CLEAN_TOK=$(printf '%s' "$APP_GH_TOKEN" | tr -d '\r\n\t ' | sed 's/\xef\xbb\xbf//g')
+            python3 - << PYEOF
+          import pathlib
+          tok = """$CLEAN_TOK"""
+          for p in [pathlib.Path("www/index.html"), pathlib.Path("index.html")]:
+              if p.exists():
+                  txt = p.read_text(encoding="utf-8")
+                  txt = txt.replace("__BUILTIN_GH_TOKEN__", tok)
+                  p.write_text(txt, encoding="utf-8")
+                  print(f"Injected APP_GH_TOKEN into {p}")
+          PYEOF
+          fi
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies & sync Capacitor Android
+        run: |
+          npm install
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Maven Mirror, Version, Permissions & Custom Icon
+        run: |
+          if [ -f "android/build.gradle" ]; then
+            sed -i 's|mavenCentral()|maven { url "https://maven-central.storage-download.googleapis.com/maven2" }\n        mavenCentral()|g' android/build.gradle
+          fi
+
+          BUILD_GRADLE="android/app/build.gradle"
+          sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/" "$BUILD_GRADLE"
+          sed -i "s/versionName \"[^\"]*\"/versionName \"${APP_VER}\"/" "$BUILD_GRADLE"
+
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />|' "$MANIFEST"
+          fi
+          if ! grep -q "android.hardware.camera" "$MANIFEST"; then
+            sed -i 's|<application|<uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application|' "$MANIFEST"
+          fi
+
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          if [ -f "assets/icon.png" ]; then
+            for dir in android/app/src/main/res/mipmap-*; do
+              if [ -d "$dir" ]; then
+                cp assets/icon.png "$dir/ic_launcher.png"
+                cp assets/icon.png "$dir/ic_launcher_round.png"
+                cp assets/icon.png "$dir/ic_launcher_foreground.png"
+              fi
+            done
+          fi
+
+      - name: Build Signed Release APK (or Debug fallback if Keystore Secrets unset)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          CLEAN_B64=$(printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n\t ' | sed 's/\xef\xbb\xbf//g')
+          CLEAN_KS_PASS=$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n\t ' | sed 's/\xef\xbb\xbf//g')
+          CLEAN_ALIAS=$(printf '%s' "$KEY_ALIAS" | tr -d '\r\n\t ' | sed 's/\xef\xbb\xbf//g')
+          CLEAN_KEY_PASS=$(printf '%s' "$KEY_PASSWORD" | tr -d '\r\n\t ' | sed 's/\xef\xbb\xbf//g')
+
+          cd android
+          chmod +x gradlew
+
+          if [ -n "$CLEAN_B64" ] && [ -n "$CLEAN_KS_PASS" ] && [ -n "$CLEAN_ALIAS" ]; then
+            echo "Keystore secrets detected — building SIGNED Release APK..."
+            echo "$CLEAN_B64" | base64 -d > app/kaizen-release.jks
+
+            cat << 'SIGNING' >> app/build.gradle
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file("kaizen-release.jks")
+                      storePassword System.getenv("CLEAN_KS_PASS")
+                      keyAlias System.getenv("CLEAN_ALIAS")
+                      keyPassword System.getenv("CLEAN_KEY_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                  }
+              }
+          }
+          SIGNING
+
+            export CLEAN_KS_PASS CLEAN_ALIAS CLEAN_KEY_PASS
+            ./gradlew assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "../Kaizen-AI-v${APP_VER}.apk"
+            echo "SIGNED_MODE=Signed Release" >> $GITHUB_ENV
+          else
+            echo "No Keystore secrets found — building Debug APK..."
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../Kaizen-AI-v${APP_VER}.apk"
+            echo "SIGNED_MODE=Debug" >> $GITHUB_ENV
+          fi
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kaizen-AI-v${{ env.APP_VER }}-APK
+          path: Kaizen-AI-v${{ env.APP_VER }}.apk
+
+      - name: Publish GitHub Release for In-App OTA Updates
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VER }}
+          name: Kaizen AI v${{ env.APP_VER }}
+          body: |
+            Automated **Kaizen AI v${{ env.APP_VER }}** (${{ env.SIGNED_MODE }} Build #${{ github.run_number }}).
+            - Before & After Photo Capture + Gemini AI Auto-Fill
+            - 2-Way GitHub Auto-Sync & Excel Sheet Generator
+            - In-App OTA Update Support
+          files: Kaizen-AI-v${{ env.APP_VER }}.apk
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
